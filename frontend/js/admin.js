@@ -774,13 +774,19 @@ document.addEventListener("DOMContentLoaded", () => {
                 return;
             }
 
+            const fileInput = document.getElementById("upload-file");
+            if (!fileInput.files || fileInput.files.length === 0) {
+                alert("Please select a file to upload.");
+                return;
+            }
+
             const formData = new FormData();
             formData.append("title", document.getElementById("upload-title").value);
             formData.append("category", document.getElementById("upload-category").value);
             formData.append("type", document.getElementById("upload-type").value);
             formData.append("price", document.getElementById("upload-price").value);
             formData.append("is_locked", document.getElementById("upload-is-locked").checked);
-            formData.append("file", document.getElementById("upload-file").files[0]);
+            formData.append("file", fileInput.files[0]);
 
             const submitBtn = uploadForm.querySelector("button[type='submit']");
             submitBtn.textContent = "Uploading...";
@@ -795,7 +801,14 @@ document.addEventListener("DOMContentLoaded", () => {
                     body: formData
                 });
 
-                const result = await response.json();
+                const responseText = await response.text();
+                let result;
+                try {
+                    result = JSON.parse(responseText);
+                } catch (e) {
+                    throw new Error("Server error: " + responseText.substring(0, 120));
+                }
+
                 if (!response.ok) throw new Error(result.error || "Upload failed");
 
                 alert("Media uploaded successfully!");

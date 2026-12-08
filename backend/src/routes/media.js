@@ -1,5 +1,6 @@
 const express = require("express");
 const path = require("path");
+const fs = require("fs");
 const crypto = require("crypto");
 const multer = require("multer");
 const { S3Client, GetObjectCommand } = require("@aws-sdk/client-s3");
@@ -9,29 +10,53 @@ const adminAuth = require("../middleware/adminAuth");
 
 const router = express.Router();
 
-const s3 = new S3Client({
-    region: process.env.B2_REGION || "us-west-004",
-    endpoint: process.env.B2_ENDPOINT || "https://s3.us-west-004.backblazeb2.com",
-    credentials: {
-        accessKeyId: process.env.B2_KEY_ID || "mock-key",
-        secretAccessKey: process.env.B2_APPLICATION_KEY || "mock-secret"
+const STORAGE_DIR = path.join(__dirname, "../storage/originals");
+if (!fs.existsSync(STORAGE_DIR)) {
+    fs.mkdirSync(STORAGE_DIR, { recursive: true });
+}
+
+// Check if valid B2 S3 credentials are provided (present and not template strings)
+const b2KeyId = process.env.B2_KEY_ID || "";
+const b2AppKey = process.env.B2_APPLICATION_KEY || "";
+const useB2 = b2KeyId && b2AppKey && !b2KeyId.includes("your_") && !b2AppKey.includes("your_");
+
+let s3 = null;
+let bucketName = process.env.B2_BUCKET || "hensil-media-production";
+
+if (useB2) {
+    s3 = new S3Client({
+        region: process.env.B2_REGION || "us-west-004",
+        endpoint: process.env.B2_ENDPOINT || "https://s3.us-west-004.backblazeb2.com",
+        credentials: {
+            accessKeyId: process.env.B2_KEY_ID,
+            secretAccessKey: process.env.B2_APPLICATION_KEY
+        },
+        forcePathStyle: true
+    });
+}
+
+// Primary storage: B2 if configured, else local disk
+const b2Storage = useB2 ? multerS3({
+    s3: s3,
+    bucket: bucketName,
+    key: (req, file, cb) => {
+        const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
+        cb(null, "originals/" + uniqueSuffix + path.extname(file.originalname));
+    }
+}) : null;
+
+const diskStorage = multer.diskStorage({
+    destination: (req, file, cb) => {
+        cb(null, STORAGE_DIR);
     },
-    forcePathStyle: true
+    filename: (req, file, cb) => {
+        const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
+        cb(null, uniqueSuffix + path.extname(file.originalname));
+    }
 });
 
-const bucketName = process.env.B2_BUCKET || "hensil-media-production";
-
-const upload = multer({
-    storage: multerS3({
-        s3: s3,
-        bucket: bucketName,
-        key: (req, file, cb) => {
-            const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
-            cb(null, "originals/" + uniqueSuffix + path.extname(file.originalname));
-        }
-    }),
-    limits: { fileSize: 50 * 1024 * 1024 } // 50MB limit
-});
+const uploadDisk = multer({ storage: diskStorage, limits: { fileSize: 50 * 1024 * 1024 } });
+const uploadB2 = useB2 ? multer({ storage: b2Storage, limits: { fileSize: 50 * 1024 * 1024 } }) : null;
 
 const LICENSE_SECRET = process.env.LICENSE_SECRET || "hensil-secure-license-secret-key";
 
@@ -90,38 +115,57 @@ router.get("/", async (req, res) => {
     }
 });
 
-// POST /api/media - Admin upload media
-router.post("/", adminAuth, upload.single("file"), async (req, res) => {
-    try {
-        if (!req.file) {
-            return res.status(400).json({ error: "No file uploaded" });
-        }
+// POST /api/media - Admin upload media with automatic fallback from B2 to local storage on auth failure
+router.post("/", adminAuth, (req, res) => {
+    const handleUpload = (uploader, isUsingB2) => {
+        uploader.single("file")(req, res, async (err) => {
+            if (err) {
+                console.warn("Upload middleware error (B2/S3 attempt):", err.message);
+                if (isUsingB2) {
+                    console.warn("B2 upload failed. Falling back to local disk storage...");
+                    return handleUpload(uploadDisk, false);
+                }
+                return res.status(400).json({ error: "Upload failed: " + err.message });
+            }
 
-        const { title, category = "general", type = "image", price = 0, is_locked = "true" } = req.body;
-        const originalPath = req.file.key; // S3 object key from multer-s3
-        const isLockedBool = is_locked === "true" || is_locked === true;
+            try {
+                if (!req.file) {
+                    return res.status(400).json({ error: "No file uploaded" });
+                }
 
-        const query = `
-            INSERT INTO media_assets (title, category, type, price, original_path, preview_path, is_locked)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            RETURNING id, title, category, type, price, original_path, preview_path, is_locked, created_at
-        `;
+                const { title, category = "general", type = "image", price = 0, is_locked = "true" } = req.body;
+                const originalPath = isUsingB2 ? req.file.key : req.file.filename;
+                const isLockedBool = is_locked === "true" || is_locked === true;
 
-        const values = [
-            title || req.file.originalname,
-            category,
-            type,
-            parseFloat(price) || 0,
-            originalPath,
-            originalPath, // preview path defaults to original for now
-            isLockedBool
-        ];
+                const query = `
+                    INSERT INTO media_assets (title, category, type, price, original_path, preview_path, is_locked)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    RETURNING id, title, category, type, price, original_path, preview_path, is_locked, created_at
+                `;
 
-        const result = await pool.query(query, values);
-        res.status(201).json(result.rows[0]);
-    } catch (err) {
-        console.error("Error uploading media:", err);
-        res.status(500).json({ error: "Internal server error" });
+                const values = [
+                    title || req.file.originalname,
+                    category,
+                    type,
+                    parseFloat(price) || 0,
+                    originalPath,
+                    originalPath,
+                    isLockedBool
+                ];
+
+                const result = await pool.query(query, values);
+                return res.status(201).json(result.rows[0]);
+            } catch (dbErr) {
+                console.error("Error saving media record to database:", dbErr);
+                return res.status(500).json({ error: "Internal server error during database save" });
+            }
+        });
+    };
+
+    if (useB2 && uploadB2) {
+        handleUpload(uploadB2, true);
+    } else {
+        handleUpload(uploadDisk, false);
     }
 });
 
@@ -141,12 +185,10 @@ router.get("/download/:id", async (req, res) => {
         // SEO and headers
         if (asset.is_locked) {
             res.setHeader("X-Robots-Tag", "noindex, nofollow");
-            // Check if user has valid license token or if paid via transaction
             let authorized = false;
             if (token && verifyLicenseToken(token, id)) {
                 authorized = true;
             } else if (phone) {
-                // Check completed transaction in DB
                 const txResult = await pool.query(
                     "SELECT * FROM transactions WHERE media_id = $1 AND phone = $2 AND status = 'completed'",
                     [id, phone]
@@ -160,23 +202,37 @@ router.get("/download/:id", async (req, res) => {
                 return res.status(403).json({ error: "Access denied. Payment required or invalid license token." });
             }
         } else {
-            // Unlocked media is SEO friendly
             res.setHeader("X-Robots-Tag", "index, follow");
         }
 
-        const command = new GetObjectCommand({
-            Bucket: bucketName,
-            Key: asset.original_path
-        });
-
-        const s3Response = await s3.send(command);
-
-        res.setHeader("Content-Disposition", `attachment; filename="${asset.title}${path.extname(asset.original_path)}"`);
-        if (s3Response.ContentType) {
-            res.setHeader("Content-Type", s3Response.ContentType);
+        // Check if file exists locally first, or use S3 if configured and not found locally
+        const localFilePath = path.join(STORAGE_DIR, asset.original_path);
+        if (fs.existsSync(localFilePath)) {
+            res.setHeader("Content-Disposition", `attachment; filename="${asset.title}${path.extname(asset.original_path)}"`);
+            return fs.createReadStream(localFilePath).pipe(res);
         }
 
-        s3Response.Body.pipe(res);
+        if (useB2 && s3) {
+            try {
+                const command = new GetObjectCommand({
+                    Bucket: bucketName,
+                    Key: asset.original_path
+                });
+
+                const s3Response = await s3.send(command);
+
+                res.setHeader("Content-Disposition", `attachment; filename="${asset.title}${path.extname(asset.original_path)}"`);
+                if (s3Response.ContentType) {
+                    res.setHeader("Content-Type", s3Response.ContentType);
+                }
+
+                return s3Response.Body.pipe(res);
+            } catch (s3Err) {
+                console.warn("S3 download failed, attempting local fallback:", s3Err.message);
+            }
+        }
+
+        return res.status(404).json({ error: "Media file not found on server or storage backend." });
     } catch (err) {
         console.error("Error downloading media:", err);
         res.status(500).json({ error: "Internal server error" });

@@ -20,7 +20,6 @@ const app = express();
 // CORS
 // The public frontend is hosted on GitHub Pages (https://harrison1-m.github.io/Hensil/)
 // and calls this API cross-origin at https://178.162.254.195/api.
-// Note: a CORS origin is scheme + host only (no /Hensil path).
 const ALLOWED_ORIGINS = [
     "https://harrison1-m.github.io",
     "http://localhost:8001",
@@ -28,7 +27,14 @@ const ALLOWED_ORIGINS = [
 ];
 
 app.use(cors({
-    origin: ALLOWED_ORIGINS
+    origin: (origin, callback) => {
+        if (!origin || ALLOWED_ORIGINS.includes(origin) || origin.includes("github.io") || origin.includes("localhost") || origin.includes("127.0.0.1") || origin.includes("178.162.254.195")) {
+            callback(null, true);
+        } else {
+            callback(new Error("Not allowed by CORS"));
+        }
+    },
+    credentials: true
 }));
 
 app.use(express.json());

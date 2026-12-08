@@ -1,27 +1,33 @@
 const express = require("express");
 const path = require("path");
-const fs = require("fs");
 const crypto = require("crypto");
 const multer = require("multer");
+const { S3Client, GetObjectCommand } = require("@aws-sdk/client-s3");
+const multerS3 = require("multer-s3");
 const pool = require("../db");
 const adminAuth = require("../middleware/adminAuth");
 
 const router = express.Router();
 
-const STORAGE_DIR = path.join(__dirname, "../../storage/originals");
-const PREVIEW_DIR = path.join(__dirname, "../../storage/previews");
+const s3 = new S3Client({
+    region: process.env.B2_REGION || "us-west-004",
+    endpoint: process.env.B2_ENDPOINT || "https://s3.us-west-004.backblazeb2.com",
+    credentials: {
+        accessKeyId: process.env.B2_KEY_ID || "mock-key",
+        secretAccessKey: process.env.B2_APPLICATION_KEY || "mock-secret"
+    },
+    forcePathStyle: true
+});
 
-if (!fs.existsSync(STORAGE_DIR)) fs.mkdirSync(STORAGE_DIR, { recursive: true });
-if (!fs.existsSync(PREVIEW_DIR)) fs.mkdirSync(PREVIEW_DIR, { recursive: true });
+const bucketName = process.env.B2_BUCKET || "hensil-media-production";
 
 const upload = multer({
-    storage: multer.diskStorage({
-        destination: (req, file, cb) => {
-            cb(null, STORAGE_DIR);
-        },
-        filename: (req, file, cb) => {
+    storage: multerS3({
+        s3: s3,
+        bucket: bucketName,
+        key: (req, file, cb) => {
             const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
-            cb(null, uniqueSuffix + path.extname(file.originalname));
+            cb(null, "originals/" + uniqueSuffix + path.extname(file.originalname));
         }
     }),
     limits: { fileSize: 50 * 1024 * 1024 } // 50MB limit
@@ -92,7 +98,7 @@ router.post("/", adminAuth, upload.single("file"), async (req, res) => {
         }
 
         const { title, category = "general", type = "image", price = 0, is_locked = "true" } = req.body;
-        const originalPath = req.file.filename;
+        const originalPath = req.file.key; // S3 object key from multer-s3
         const isLockedBool = is_locked === "true" || is_locked === true;
 
         const query = `
@@ -107,7 +113,7 @@ router.post("/", adminAuth, upload.single("file"), async (req, res) => {
             type,
             parseFloat(price) || 0,
             originalPath,
-            originalPath, // preview path defaults to original for now (watermarked on client/rendering)
+            originalPath, // preview path defaults to original for now
             isLockedBool
         ];
 
@@ -158,12 +164,19 @@ router.get("/download/:id", async (req, res) => {
             res.setHeader("X-Robots-Tag", "index, follow");
         }
 
-        const filePath = path.join(STORAGE_DIR, asset.original_path);
-        if (!fs.existsSync(filePath)) {
-            return res.status(404).json({ error: "File not found on server storage" });
+        const command = new GetObjectCommand({
+            Bucket: bucketName,
+            Key: asset.original_path
+        });
+
+        const s3Response = await s3.send(command);
+
+        res.setHeader("Content-Disposition", `attachment; filename="${asset.title}${path.extname(asset.original_path)}"`);
+        if (s3Response.ContentType) {
+            res.setHeader("Content-Type", s3Response.ContentType);
         }
 
-        res.download(filePath, asset.title + path.extname(asset.original_path));
+        s3Response.Body.pipe(res);
     } catch (err) {
         console.error("Error downloading media:", err);
         res.status(500).json({ error: "Internal server error" });

@@ -12,3 +12,11 @@ yarn-error.log*
 # OS Files
 .DS_Store
 Thumbs.db
+
+# Migration Plans & Guides
+B2_MIGRATION_PLAN.md
+B2_OPERATIONAL_SETUP_GUIDE.md
+*MIGRATION_PLAN.md
+*SETUP_GUIDE.md
+
+
